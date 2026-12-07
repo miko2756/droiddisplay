@@ -6,7 +6,7 @@ use super::clipboard::Clipboard;
 use super::encoder::{Encoder, EncoderConfig};
 use super::input::Injector;
 use super::monitors::{self, Monitor};
-use super::{audio, ComGuard};
+use super::{audio, vdd_device, ComGuard};
 use crate::input::InputTarget;
 use crate::negotiate::{auto_bitrate, fit_aspect};
 use crate::platform::{
@@ -27,6 +27,10 @@ pub struct WinPlatform {
     mode_changed: Option<String>,
     notices: Option<FrameSink>,
     input_notice_sent: bool,
+    /// Turn the Virtual Display Driver on for an extended stream and off when the session ends.
+    vdd_toggle: bool,
+    /// This session turned the driver on, so it turns it off again at the end.
+    vdd_turned_on: bool,
     _com: ComGuard,
 }
 
@@ -37,6 +41,8 @@ impl WinPlatform {
         if monitors.is_empty() {
             bail!("no monitor attached to the desktop");
         }
+        // Only check explicit indices against the monitors present now; the virtual display
+        // may appear later when this session turns it on.
         if let Some(i) = monitor_choice {
             if i >= monitors.len() {
                 bail!(
@@ -55,8 +61,47 @@ impl WinPlatform {
             mode_changed: None,
             notices: None,
             input_notice_sent: false,
+            vdd_toggle: true,
+            vdd_turned_on: false,
             _com: com,
         })
+    }
+
+    /// Whether to turn the Virtual Display Driver on for extended streams and off afterwards.
+    pub fn with_vdd_toggle(mut self, on: bool) -> WinPlatform {
+        self.vdd_toggle = on;
+        self
+    }
+
+    /// Turns the driver on when an extended stream needs it and it is installed but off.
+    /// Returns a message for the client when that fails.
+    fn ensure_vdd(&mut self, monitors: &mut Vec<Monitor>) -> Option<String> {
+        if !self.vdd_toggle
+            || self.monitor_choice.is_some()
+            || monitors.iter().any(|m| m.virtual_display)
+            || vdd_device::status() != vdd_device::VddState::Off
+        {
+            return None;
+        }
+        crate::info!("turning the virtual display on");
+        match vdd_device::set_enabled(true) {
+            Ok(_) => {
+                self.vdd_turned_on = true;
+                let appeared = vdd_device::wait_for(Duration::from_secs(8), || {
+                    monitors::list().is_ok_and(|l| l.iter().any(|m| m.virtual_display))
+                });
+                if let Ok(l) = monitors::list() {
+                    *monitors = l;
+                }
+                (!appeared).then(|| {
+                    "The virtual display was turned on but is not part of the desktop yet (check Display settings)".to_string()
+                })
+            }
+            Err(e) => {
+                crate::warn!("could not turn the virtual display on: {e:#}");
+                Some(format!("Could not turn the virtual display on: {e:#}"))
+            }
+        }
     }
 
     fn pick(&self, monitors: &[Monitor], mirror: bool) -> usize {
@@ -71,6 +116,17 @@ impl WinPlatform {
             .iter()
             .position(|m| m.virtual_display)
             .unwrap_or(primary)
+    }
+}
+
+impl Drop for WinPlatform {
+    fn drop(&mut self) {
+        // Normally end_session already did this; covers sessions torn down early.
+        if std::mem::take(&mut self.vdd_turned_on) {
+            if let Err(e) = vdd_device::set_enabled(false) {
+                crate::warn!("could not turn the virtual display off: {e:#}");
+            }
+        }
     }
 }
 
@@ -111,10 +167,15 @@ impl Platform for WinPlatform {
     ) -> anyhow::Result<OpenedStream> {
         let plan = req.plan;
         let mirror_requested = plan.wants_mirror();
-        let monitors = monitors::list()?;
+        let mut monitors = monitors::list()?;
         if monitors.is_empty() {
             bail!("no monitor attached to the desktop");
         }
+        let vdd_problem = if mirror_requested {
+            None
+        } else {
+            self.ensure_vdd(&mut monitors)
+        };
         let idx = self
             .pick(&monitors, mirror_requested)
             .min(monitors.len() - 1);
@@ -122,12 +183,15 @@ impl Platform for WinPlatform {
         let extend = m.virtual_display && !mirror_requested;
         let mut notices = Vec::new();
         if !mirror_requested && !m.virtual_display {
+            let name = if m.friendly_name.is_empty() { &m.gdi_name } else { &m.friendly_name };
             notices.push((
                 notice::VIRTUAL_DISPLAY_UNAVAILABLE,
-                format!(
-                    "No virtual display found (install the Virtual Display Driver for an extra monitor); mirroring {}",
-                    if m.friendly_name.is_empty() { &m.gdi_name } else { &m.friendly_name }
-                ),
+                match &vdd_problem {
+                    Some(why) => format!("{why}; mirroring {name}"),
+                    None => format!(
+                        "No virtual display found (install the Virtual Display Driver for an extra monitor); mirroring {name}"
+                    ),
+                },
             ));
         }
 
@@ -332,6 +396,12 @@ impl Platform for WinPlatform {
         self.injector.set_target(None);
         if let Some(gdi) = self.mode_changed.take() {
             monitors::restore_mode(&gdi);
+        }
+        if std::mem::take(&mut self.vdd_turned_on) {
+            crate::info!("turning the virtual display off");
+            if let Err(e) = vdd_device::set_enabled(false) {
+                crate::warn!("could not turn the virtual display off: {e:#}");
+            }
         }
     }
 }

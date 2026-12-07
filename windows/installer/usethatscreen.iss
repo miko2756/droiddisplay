@@ -1,6 +1,7 @@
 ; Use That Screen Windows installer (Inno Setup 6)
 ; Build locally from windows\:
 ;   cargo build --release
+;   powershell -ExecutionPolicy Bypass -File installer\fetch-vdd.ps1   (bundled display driver)
 ;   iscc installer\usethatscreen.iss
 
 #ifndef AppVersion
@@ -46,15 +47,16 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-WelcomeLabel2=This will install Use That Screen on your PC so you can use any Android phone or tablet as a second monitor, touch screen, and pen tablet.%n%nFor extended display, follow the Virtual Display Driver setup in the Use That Screen README. Setup can install the optional USB tools.
+WelcomeLabel2=This will install Use That Screen on your PC so you can use any Android phone or tablet as a second monitor, touch screen, and pen tablet.%n%nSetup can also install the open-source Virtual Display Driver for an extended desktop (Windows asks for administrator permission), and the optional USB tools.
 WizardSelectTasks=Customize Your Setup
 SelectTasksDesc=Choose the extras you want to include.
 SelectTasksLabel2=Recommended options are already checked. Click Next when you're ready.
 FinishedHeadingLabel=Use That Screen is ready!
-FinishedLabel=Use That Screen has been installed on your computer.%n%nOpen Use That Screen on your Android device to connect over Wi-Fi or USB.%n%nIf you added display resolutions, reload the driver or restart Windows to apply them.
+FinishedLabel=Use That Screen has been installed on your computer.%n%nOpen Use That Screen on your Android device to connect over Wi-Fi or USB.%n%nThe virtual display turns on when a device connects and off when it disconnects. You can also switch it from the app or its tray menu.
 
 [Tasks]
-Name: "vddresolutions"; Description: "Add Android tablet && phone resolutions (driver reload required)"; GroupDescription: "Display & USB setup:"; Check: ShouldOfferVddResolutions
+Name: "installvdd"; Description: "Install the virtual display driver for an extended desktop (asks for administrator permission)"; GroupDescription: "Display & USB setup:"
+Name: "vddresolutions"; Description: "Add Android tablet && phone resolutions to the virtual display"; GroupDescription: "Display & USB setup:"; Check: ShouldOfferVddResolutions
 Name: "installadb"; Description: "Enable USB cable connections (installs Android Platform-Tools / adb via winget)"; GroupDescription: "Display & USB setup:"; Check: ShouldOfferAdbInstall
 Name: "autostart"; Description: "Launch Use That Screen automatically when Windows starts"; GroupDescription: "Shortcuts & startup:"; Flags: unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts & startup:"; Flags: unchecked
@@ -66,6 +68,15 @@ Source: "..\target\release\usethatscreen-win.exe"; DestDir: "{app}"; Flags: igno
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "add-vdd-resolutions.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: vddresolutions
+; Virtual Display Driver (MIT, github.com/VirtualDrivers/Virtual-Display-Driver), signed package
+; fetched by fetch-vdd.ps1. Kept in {app}\driver so the uninstaller can remove it.
+Source: "vdd\MttVDD.inf"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "vdd\MttVDD.cat"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "vdd\MttVDD.dll"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "vdd\vdd_settings.xml"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "add-vdd-resolutions.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "install-vdd.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
+Source: "uninstall-vdd.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion; Tasks: installvdd
 
 [Icons]
 Name: "{group}\Use That Screen"; Filename: "{app}\usethatscreen-gui.exe"; Comment: "Turn an Android phone or tablet into a second monitor"
@@ -133,7 +144,34 @@ end;
 
 function ShouldOfferVddResolutions: Boolean;
 begin
-  Result := FileExists('C:\VirtualDisplayDriver\vdd_settings.xml');
+  // The bundled driver install creates the settings file, so always offer it.
+  Result := True;
+end;
+
+function PowerShellExe: String;
+begin
+  Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+// Runs a PowerShell script with administrator rights: directly in an admin install,
+// otherwise through a UAC prompt. Returns the script's exit code, or -1 if it did not run.
+function RunScriptElevated(Script, Args: String): Integer;
+var
+  Params: String;
+  ResultCode: Integer;
+begin
+  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + Script + '" ' + Args;
+  if IsAdminInstallMode then
+  begin
+    if not Exec(PowerShellExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      ResultCode := -1;
+  end
+  else
+  begin
+    if not ShellExec('runas', PowerShellExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      ResultCode := -1;
+  end;
+  Result := ResultCode;
 end;
 
 function ShouldOfferAdbInstall: Boolean;
@@ -206,6 +244,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  Args: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -213,7 +252,19 @@ begin
   if WizardIsTaskSelected('addtopath') then
     AddToPath(ExpandConstant('{app}'));
 
-  if WizardIsTaskSelected('vddresolutions') then
+  if WizardIsTaskSelected('installvdd') then
+  begin
+    WizardForm.StatusLabel.Caption := 'Installing the virtual display driver...';
+    Args := '-AppDir "' + ExpandConstant('{app}') + '" -StartOff';
+    if WizardIsTaskSelected('vddresolutions') then
+      Args := Args + ' -AddResolutions';
+    ResultCode := RunScriptElevated(ExpandConstant('{app}\driver\install-vdd.ps1'), Args);
+    if ResultCode <> 0 then
+      SuppressibleMsgBox('Setup could not install the virtual display driver (code ' + IntToStr(ResultCode) +
+        '). Use That Screen will mirror your screen instead. Details: %TEMP%\UseThatScreen-vdd-install.log',
+        mbError, MB_OK, IDOK);
+  end
+  else if WizardIsTaskSelected('vddresolutions') and FileExists('C:\VirtualDisplayDriver\vdd_settings.xml') then
   begin
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       '-NoProfile -ExecutionPolicy Bypass -File "' +
@@ -225,7 +276,17 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Script: String;
 begin
+  // Before files are deleted: remove the driver if Setup installed it.
+  if (CurUninstallStep = usUninstall) and
+    RegValueExists(HKLM64, 'SOFTWARE\UseThatScreen', 'InstalledVdd') then
+  begin
+    Script := ExpandConstant('{app}\driver\uninstall-vdd.ps1');
+    if FileExists(Script) then
+      RunScriptElevated(Script, '-AppDir "' + ExpandConstant('{app}') + '"');
+  end;
   if CurUninstallStep = usPostUninstall then
     RemoveFromPath;
 end;

@@ -23,6 +23,7 @@ mod app {
     use usethatscreen::proto::messages::{bye, Codec, DEFAULT_PORT};
     use usethatscreen::session::{self, SessionConfig, SessionHandle, SessionState, StreamInfo};
     use usethatscreen::win::monitors;
+    use usethatscreen::win::vdd_device::{self, VddState};
     use usethatscreen::{info, warn};
     use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
     use std::collections::{BTreeMap, HashMap};
@@ -175,6 +176,10 @@ mod app {
         PairingPrompt(PairingPrompt),
         ShowWindow,
         QuitRequested,
+        /// Turn the virtual display on (true) or off (false), from the tray menu.
+        SetVdd(bool),
+        /// A virtual display change finished: Ok(restart needed) or an error.
+        VddChanged(Result<bool, String>),
     }
 
     #[derive(Default)]
@@ -205,6 +210,9 @@ mod app {
         usb_snapshot: Arc<Mutex<UsbSnapshot>>,
         usb_stop: Arc<AtomicBool>,
         monitors: Vec<MonitorItem>,
+        vdd_state: VddState,
+        vdd_busy: bool,
+        vdd_notice: Option<String>,
 
         // Sessions & pairing
         sessions: BTreeMap<String, ActiveSession>,
@@ -220,6 +228,8 @@ mod app {
         stream_audio: bool,
         sync_clipboard: bool,
         verbose_logs: bool,
+        /// Turn the virtual display on for each stream and off afterwards.
+        vdd_auto: bool,
 
         // UI inputs & state
         manual_address: String,
@@ -289,14 +299,8 @@ mod app {
 
             // Create system tray icon on UI thread
             let hwnd = Arc::new(AtomicIsize::new(0));
-            let (tray, show_id, quit_id) = build_tray_icon();
-            spawn_tray_listener(
-                tx.clone(),
-                cc.egui_ctx.clone(),
-                hwnd.clone(),
-                show_id,
-                quit_id,
-            );
+            let (tray, ids) = build_tray_icon();
+            spawn_tray_listener(tx.clone(), cc.egui_ctx.clone(), hwnd.clone(), ids);
 
             let monitors = query_monitors();
             let store = PairingStore::open(PairingStore::default_path()).ok();
@@ -323,6 +327,9 @@ mod app {
                 usb_snapshot,
                 usb_stop,
                 monitors,
+                vdd_state: vdd_device::status(),
+                vdd_busy: false,
+                vdd_notice: None,
                 sessions: BTreeMap::new(),
                 usb_retry_after: HashMap::new(),
                 pairing_prompt: None,
@@ -335,6 +342,7 @@ mod app {
                 stream_audio: true,
                 sync_clipboard: true,
                 verbose_logs: false,
+                vdd_auto: true,
                 manual_address: String::new(),
                 saved_connections,
                 editing_connection: None,
@@ -435,9 +443,62 @@ mod app {
                     UiEvent::QuitRequested => {
                         self.begin_quit();
                     }
+                    UiEvent::SetVdd(on) => {
+                        self.set_vdd(on);
+                    }
+                    UiEvent::VddChanged(result) => {
+                        self.vdd_busy = false;
+                        self.vdd_state = vdd_device::status();
+                        self.monitors = query_monitors();
+                        self.last_monitor_refresh = Instant::now();
+                        match result {
+                            Ok(true) => {
+                                self.vdd_notice = Some(
+                                    "Restart Windows to finish changing the virtual display."
+                                        .into(),
+                                )
+                            }
+                            Ok(false) => self.vdd_notice = None,
+                            Err(e) => self.last_error = Some(e),
+                        }
+                    }
                 }
             }
             self.refresh_tray_icon();
+        }
+
+        /// Turns the virtual display on or off on a worker thread (it may show a UAC prompt).
+        fn set_vdd(&mut self, on: bool) {
+            if self.vdd_busy {
+                return;
+            }
+            if on && self.vdd_state == VddState::On || !on && self.vdd_state == VddState::Off {
+                return;
+            }
+            if !on && self.is_streaming() && self.has_vdd() {
+                self.last_error = Some(
+                    "Disconnect before turning the virtual display off.".into(),
+                );
+                return;
+            }
+            self.vdd_busy = true;
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::Builder::new()
+                .name("usethatscreen-vdd".into())
+                .spawn(move || {
+                    let result = vdd_device::set_enabled(on).map_err(|e| format!("{e:#}"));
+                    if on && result.is_ok() {
+                        // Give Windows a moment to attach the monitor before refreshing.
+                        vdd_device::wait_for(Duration::from_secs(5), || {
+                            monitors::list()
+                                .is_ok_and(|l| l.iter().any(|m| m.virtual_display))
+                        });
+                    }
+                    let _ = tx.send(UiEvent::VddChanged(result));
+                    ctx.request_repaint();
+                })
+                .ok();
         }
 
         fn show_window(&mut self) {
@@ -559,6 +620,7 @@ mod app {
             let serial = device.serial.clone();
             let cfg = self.session_config();
             let monitor_idx = self.selected_monitor;
+            let vdd_auto = self.vdd_auto;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -577,6 +639,7 @@ mod app {
                             key.clone(),
                             title,
                             monitor_idx,
+                            vdd_auto,
                             cfg,
                             handle,
                             tx.clone(),
@@ -641,6 +704,7 @@ mod app {
 
             let cfg = self.session_config();
             let monitor_idx = self.selected_monitor;
+            let vdd_auto = self.vdd_auto;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
 
@@ -653,6 +717,7 @@ mod app {
                             key.clone(),
                             title,
                             monitor_idx,
+                            vdd_auto,
                             cfg,
                             handle,
                             tx.clone(),
@@ -735,6 +800,9 @@ mod app {
             if self.window_visible {
                 if self.last_monitor_refresh.elapsed() >= Duration::from_secs(3) {
                     self.monitors = query_monitors();
+                    if !self.vdd_busy {
+                        self.vdd_state = vdd_device::status();
+                    }
                     self.last_monitor_refresh = Instant::now();
                 }
                 ctx.request_repaint_after(Duration::from_millis(500));
@@ -1408,42 +1476,108 @@ mod app {
                     );
                 });
 
-                if !has_vdd {
-                    ui.add_space(6.0);
-                    let vdd_installed = std::path::Path::new(r"C:\VirtualDisplayDriver").is_dir();
-                    ui.horizontal_wrapped(|ui| {
-                        let (msg, link_text, target_url) = if vdd_installed {
-                            (
-                                "Virtual Display Driver is installed, but displays are set to duplicate or disabled.",
-                                "Display Settings ↗",
-                                "ms-settings:display",
-                            )
-                        } else {
-                            (
-                                "Virtual Display Driver not installed (mirroring only).",
-                                "Install VDD ↗",
-                                VDD_URL,
-                            )
-                        };
-                        ui.label(RichText::new(msg).size(11.5).color(p.muted));
-                        let link = ui.add(
-                            egui::Label::new(
-                                RichText::new(link_text)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(p.accent),
-                            )
-                            .sense(egui::Sense::click()),
-                        );
-                        if link.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if link.clicked() {
-                            open_url(target_url);
-                        }
-                    });
-                }
+                ui.add_space(8.0);
+                hairline_divider(ui, p);
+                ui.add_space(6.0);
+                self.render_vdd_controls(ui, p, has_vdd);
             });
+        }
+
+        fn render_vdd_controls(&mut self, ui: &mut egui::Ui, p: Palette, has_vdd: bool) {
+            let state = self.vdd_state;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Virtual display").size(12.5).color(p.body));
+                ui.add_space(4.0);
+                let (text, color) = match state {
+                    VddState::On => ("On", p.forest),
+                    VddState::Off => ("Off", p.muted),
+                    VddState::NotInstalled => ("Not installed", p.muted),
+                    VddState::Problem(_) => ("Error", p.error_text),
+                };
+                ui.label(RichText::new(text).size(12.5).strong().color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.vdd_busy {
+                        ui.spinner();
+                        return;
+                    }
+                    match state {
+                        VddState::On => {
+                            if outline_button_sm(ui, "Turn off", p)
+                                .on_hover_text("Remove the extra screen from Windows (asks for administrator permission)")
+                                .clicked()
+                            {
+                                self.set_vdd(false);
+                            }
+                        }
+                        VddState::Off | VddState::Problem(_) => {
+                            if primary_button_sm(ui, "Turn on", p)
+                                .on_hover_text("Add the extra screen to Windows (asks for administrator permission)")
+                                .clicked()
+                            {
+                                self.set_vdd(true);
+                            }
+                        }
+                        VddState::NotInstalled => {}
+                    }
+                });
+            });
+
+            if state != VddState::NotInstalled {
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.vdd_auto,
+                    RichText::new("Only while streaming (turn on and off automatically)")
+                        .color(p.ink),
+                )
+                .on_hover_text(
+                    "Turns the virtual display on when a device connects and off when it disconnects, so Windows only sees the extra screen while you use it.",
+                );
+            }
+
+            let hint: Option<(&str, &str, &str)> = match state {
+                VddState::NotInstalled => Some((
+                    "Driver not installed (mirroring only). Re-run Use That Screen Setup and keep \"Install the virtual display driver\" checked.",
+                    "Driver page ↗",
+                    VDD_URL,
+                )),
+                VddState::On if !has_vdd => Some((
+                    "The virtual display is on, but Windows is duplicating or not using it.",
+                    "Display Settings ↗",
+                    "ms-settings:display",
+                )),
+                VddState::Problem(_) => Some((
+                    "Windows reports a problem with the driver. Try turning it off and on, or restart Windows.",
+                    "Display Settings ↗",
+                    "ms-settings:display",
+                )),
+                _ => None,
+            };
+            let notice = self.vdd_notice.clone();
+            if let Some(msg) = notice.as_deref() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(msg).size(11.5).color(p.accent));
+            }
+            if let Some((msg, link_text, target_url)) = hint {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(msg).size(11.5).color(p.muted));
+                    let link = ui.add(
+                        egui::Label::new(
+                            RichText::new(link_text)
+                                .size(11.5)
+                                .strong()
+                                .color(p.accent),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if link.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if link.clicked() {
+                        open_url(target_url);
+                    }
+                });
+            }
         }
 
         fn render_logs_section(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1498,13 +1632,15 @@ mod app {
         key: String,
         title: String,
         monitor_idx: Option<usize>,
+        vdd_auto: bool,
         cfg: SessionConfig,
         handle: SessionHandle,
         tx: Sender<UiEvent>,
         ctx: egui::Context,
     ) -> anyhow::Result<Option<String>> {
         let mut store = PairingStore::open(PairingStore::default_path())?;
-        let mut platform = usethatscreen::win::WinPlatform::new(monitor_idx)?;
+        let mut platform =
+            usethatscreen::win::WinPlatform::new(monitor_idx)?.with_vdd_toggle(vdd_auto);
 
         let prompt_tx = tx.clone();
         let prompt_ctx = ctx.clone();
@@ -1636,13 +1772,29 @@ mod app {
             .ok();
     }
 
-    fn build_tray_icon() -> (Option<TrayIcon>, MenuId, MenuId) {
+    struct TrayIds {
+        show: MenuId,
+        vdd_on: MenuId,
+        vdd_off: MenuId,
+        quit: MenuId,
+    }
+
+    fn build_tray_icon() -> (Option<TrayIcon>, TrayIds) {
         let menu = Menu::new();
         let show_item = MenuItem::new("Show Use That Screen", true, None);
+        let vdd_on_item = MenuItem::new("Turn virtual display on", true, None);
+        let vdd_off_item = MenuItem::new("Turn virtual display off", true, None);
         let quit_item = MenuItem::new("Quit Use That Screen", true, None);
-        let show_id = show_item.id().clone();
-        let quit_id = quit_item.id().clone();
+        let ids = TrayIds {
+            show: show_item.id().clone(),
+            vdd_on: vdd_on_item.id().clone(),
+            vdd_off: vdd_off_item.id().clone(),
+            quit: quit_item.id().clone(),
+        };
         let _ = menu.append(&show_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&vdd_on_item);
+        let _ = menu.append(&vdd_off_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
@@ -1655,15 +1807,14 @@ mod app {
                 .build()
                 .ok()
         });
-        (tray, show_id, quit_id)
+        (tray, ids)
     }
 
     fn spawn_tray_listener(
         tx: Sender<UiEvent>,
         ctx: egui::Context,
         hwnd: Arc<AtomicIsize>,
-        show_id: MenuId,
-        quit_id: MenuId,
+        ids: TrayIds,
     ) {
         let tx_click = tx.clone();
         let ctx_click = ctx.clone();
@@ -1703,7 +1854,10 @@ mod app {
             .spawn(move || {
                 let rx = MenuEvent::receiver();
                 while let Ok(ev) = rx.recv() {
-                    if ev.id == show_id {
+                    if ev.id == ids.vdd_on || ev.id == ids.vdd_off {
+                        let _ = tx.send(UiEvent::SetVdd(ev.id == ids.vdd_on));
+                        ctx.request_repaint();
+                    } else if ev.id == ids.show {
                         let _ = tx.send(UiEvent::ShowWindow);
                         let raw = hwnd.load(Ordering::Relaxed);
                         if raw != 0 {
@@ -1713,7 +1867,7 @@ mod app {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
                         ctx.request_repaint();
-                    } else if ev.id == quit_id {
+                    } else if ev.id == ids.quit {
                         let _ = tx.send(UiEvent::QuitRequested);
                         let raw = hwnd.load(Ordering::Relaxed);
                         if raw != 0 {

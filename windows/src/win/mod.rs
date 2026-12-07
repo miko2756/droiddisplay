@@ -8,6 +8,7 @@ pub mod encoder;
 pub mod input;
 pub mod monitors;
 pub mod platform;
+pub mod vdd_device;
 
 pub use platform::WinPlatform;
 

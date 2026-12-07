@@ -17,10 +17,15 @@ usage:
   usethatscreen-win list [--seconds N]              monitors, USB (adb) and Wi-Fi (mDNS) clients, paired devices
   usethatscreen-win usb [SERIAL] [options]          connect to a USB client through adb forward
   usethatscreen-win connect HOST[:PORT] [options]   connect to a client over the network (default port 47820)
+  usethatscreen-win vdd status|on|off               show, turn on or turn off the virtual display
+                                                    (on/off ask for administrator rights)
+  usethatscreen-win vdd restart                     reload the driver after editing vdd_settings.xml
+  usethatscreen-win vdd install INF | uninstall     add / remove the driver device (used by Setup; admin)
 
 options:
   --monitor N        capture monitor N from `list` (default: the virtual display if installed,
                      else the primary monitor)
+  --no-vdd-toggle    do not turn the virtual display on for a stream and off afterwards
   --codec h264|hevc  preferred codec (used when the client can decode it)
   -y, --yes          accept the pairing code without asking
   --seconds N        end the session N seconds after streaming starts
@@ -41,12 +46,14 @@ struct Opts {
     clipboard: bool,
     audio: bool,
     test_source: bool,
+    vdd_toggle: bool,
 }
 
 fn parse(args: &[String]) -> anyhow::Result<Opts> {
     let mut o = Opts {
         clipboard: true,
         audio: true,
+        vdd_toggle: true,
         ..Default::default()
     };
     let mut it = args.iter();
@@ -62,6 +69,7 @@ fn parse(args: &[String]) -> anyhow::Result<Opts> {
             "--no-clipboard" => o.clipboard = false,
             "--no-audio" => o.audio = false,
             "--test-source" => o.test_source = true,
+            "--no-vdd-toggle" => o.vdd_toggle = false,
             "--monitor" => o.monitor = Some(value("--monitor")?.parse()?),
             "--seconds" => o.seconds = Some(value("--seconds")?.parse()?),
             "--codec" => {
@@ -98,7 +106,9 @@ fn make_platform(o: &Opts) -> anyhow::Result<Box<dyn Platform>> {
         return Ok(Box::new(usethatscreen::testsrc::TestSource::default()));
     }
     #[cfg(windows)]
-    return Ok(Box::new(usethatscreen::win::WinPlatform::new(o.monitor)?));
+    return Ok(Box::new(
+        usethatscreen::win::WinPlatform::new(o.monitor)?.with_vdd_toggle(o.vdd_toggle),
+    ));
     #[cfg(not(windows))]
     unreachable!()
 }
@@ -190,6 +200,56 @@ fn list(o: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `vdd ...`: exit code 0 = done, 3 = done but Windows needs a restart, 2 = error.
+#[cfg(windows)]
+fn vdd(o: &Opts) -> anyhow::Result<bool> {
+    use usethatscreen::win::vdd_device as dev;
+    let restart = match o.positional.first().map(String::as_str) {
+        None | Some("status") => {
+            println!("virtual display: {}", dev::status());
+            return Ok(true);
+        }
+        Some("on") => dev::set_enabled(true)?,
+        Some("off") => dev::set_enabled(false)?,
+        Some("restart") => {
+            if !dev::is_elevated() {
+                bail!("vdd restart needs administrator rights");
+            }
+            dev::restart_device()?
+        }
+        Some("install") => {
+            let inf = o
+                .positional
+                .get(1)
+                .ok_or_else(|| anyhow!("vdd install needs the path of MttVDD.inf"))?;
+            if !dev::is_elevated() {
+                bail!("vdd install needs administrator rights");
+            }
+            dev::install(std::path::Path::new(inf))?
+        }
+        Some("uninstall") => {
+            if !dev::is_elevated() {
+                bail!("vdd uninstall needs administrator rights");
+            }
+            let n = dev::remove_devices()?;
+            println!("removed {n} virtual display device(s)");
+            false
+        }
+        Some(other) => bail!("unknown vdd command {other}\n\n{USAGE}"),
+    };
+    println!("virtual display: {}", dev::status());
+    if restart {
+        println!("Windows needs a restart to finish this change.");
+        std::process::exit(3);
+    }
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+fn vdd(_: &Opts) -> anyhow::Result<bool> {
+    bail!("the virtual display driver is only available on Windows")
+}
+
 fn main() {
     #[cfg(windows)]
     usethatscreen::win::init_process();
@@ -197,6 +257,7 @@ fn main() {
     let command = args.first().cloned().unwrap_or_default();
     let result = parse(args.get(1..).unwrap_or_default()).and_then(|o| match command.as_str() {
         "list" => list(&o).map(|_| true),
+        "vdd" => vdd(&o),
         "connect" => {
             let target = o
                 .positional

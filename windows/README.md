@@ -108,9 +108,25 @@ Environment variables:
 
 ## Extra monitor: Virtual Display Driver setup
 
-Windows only adds a monitor when a display driver provides one. Use That Screen does not ship a driver. It
-uses the open-source, MIT-licensed Virtual Display Driver (an IddCx driver by VirtualDrivers /
-MikeTheTech) when that driver is installed.
+Windows only adds a monitor when a display driver provides one. Use That Screen uses the
+open-source, MIT-licensed Virtual Display Driver (an IddCx driver by VirtualDrivers / MikeTheTech).
+
+**Bundled install (recommended).** Setup's *Install the virtual display driver* option (checked by
+default) installs the pinned, signed driver package (`installer/fetch-vdd.ps1` downloads it and
+checks its SHA-256 at build time). Windows asks for administrator permission once. The driver starts
+**off**, so Windows does not see an extra screen until you use it:
+
+- With **Only while streaming** (Display & Stream section, on by default) the app turns the virtual
+  display on when a device connects and off when it disconnects.
+- **Turn on / Turn off** in the app, or the tray menu, switches it by hand.
+- `usethatscreen-win vdd status|on|off|restart` does the same from the command line;
+  `--no-vdd-toggle` disables the automatic switching for a session.
+
+Turning the driver on or off enables or disables its `Root\MttVDD` device, which needs
+administrator rights: expect a UAC prompt each time. Uninstalling Use That Screen removes the driver
+if Setup installed it.
+
+**Manual install.** To install the driver yourself instead:
 
 1. Open *Virtual Driver Control* from the project's
    [releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) and click
