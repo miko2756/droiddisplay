@@ -29,7 +29,8 @@ $desired = @(
     @(2560, 1600), @(1600, 2560), # Galaxy Tab S7/S8/S9, Xiaomi Pad 5, etc.
     @(2800, 1752), @(1752, 2800), # Galaxy Tab S7+/S8+/S9+
     @(2880, 1800), @(1800, 2880), # Xiaomi Pad 6, etc.
-    @(2960, 1848), @(1848, 2960)  # Galaxy Tab S8/S9 Ultra
+    @(2960, 1848), @(1848, 2960), # Galaxy Tab S8/S9 Ultra
+    @(3008, 1880), @(1880, 3008)  # Redmi K Pad, etc.
 )
 
 $existing = @{}
@@ -77,8 +78,12 @@ foreach ($pair in $desired) {
 # VDD applies each global refresh rate to every size, in addition to local entries.
 $resolutionCount = $resNode.SelectNodes('resolution').Count
 $modeCount = $resNode.SelectNodes('resolution/refresh_rate').Count + $resolutionCount * $globalRates.Count
-foreach ($rate in ($globalRates | Sort-Object { [int]$_.InnerText } -Descending)) {
-    if ($modeCount -le $maxModes -or [int]$rate.InnerText -le 120) {
+# Drop rates above 120 Hz first (highest first), then any other rate except 60 and 120 Hz,
+# which Android tablets use.
+$removable = @($globalRates | Where-Object { [int]$_.InnerText -gt 120 } | Sort-Object { [int]$_.InnerText } -Descending) +
+    @($globalRates | Where-Object { [int]$_.InnerText -lt 120 -and [int]$_.InnerText -ne 60 } | Sort-Object { [int]$_.InnerText } -Descending)
+foreach ($rate in $removable) {
+    if ($modeCount -le $maxModes) {
         break
     }
     [void]$rate.ParentNode.RemoveChild($rate)
