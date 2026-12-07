@@ -150,7 +150,15 @@ end;
 
 function PowerShellExe: String;
 begin
+  // An elevated ShellExec may start the SysWOW64 copy; the scripts re-launch themselves in
+  // 64-bit PowerShell so their HKLM writes reach the 64-bit registry view.
   Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+function SetupInstalledVdd: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\driver\setup-installed-driver.flag')) or
+    RegValueExists(HKLM32, 'SOFTWARE\UseThatScreen', 'InstalledVdd');
 end;
 
 // Runs a PowerShell script with administrator rights: directly in an admin install,
@@ -280,8 +288,7 @@ var
   Script: String;
 begin
   // Before files are deleted: remove the driver if Setup installed it.
-  if (CurUninstallStep = usUninstall) and
-    RegValueExists(HKLM64, 'SOFTWARE\UseThatScreen', 'InstalledVdd') then
+  if (CurUninstallStep = usUninstall) and SetupInstalledVdd then
   begin
     Script := ExpandConstant('{app}\driver\uninstall-vdd.ps1');
     if FileExists(Script) then

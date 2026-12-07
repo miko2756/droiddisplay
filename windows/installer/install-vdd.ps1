@@ -9,7 +9,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$log = Join-Path $env:TEMP "UseThatScreen-vdd-install.log"
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    # Re-run in 64-bit PowerShell so HKLM paths are the 64-bit registry view the driver reads.
+    $ps = Join-Path $env:WINDIR "sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-AppDir', $AppDir)
+    if ($AddResolutions) { $argList += '-AddResolutions' }
+    if ($StartOff) { $argList += '-StartOff' }
+    & $ps @argList
+    exit $LASTEXITCODE
+}
+$log =Join-Path $env:TEMP "UseThatScreen-vdd-install.log"
 Start-Transcript -LiteralPath $log -Force | Out-Null
 
 try {
@@ -19,7 +28,9 @@ try {
     $cat = Join-Path $driverDir "MttVDD.cat"
     $confDir = "C:\VirtualDisplayDriver"
     $vddKey = "HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver"
-    $ourKey = "HKLM:\SOFTWARE\UseThatScreen"
+    # Markers for the uninstaller (files, so registry views and key permissions don't matter).
+    $installedFlag = Join-Path $driverDir "setup-installed-driver.flag"
+    $configFlag = Join-Path $driverDir "setup-created-config.flag"
 
     foreach ($p in $cli, $inf, $cat) {
         if (-not (Test-Path -LiteralPath $p)) { throw "Missing $p" }
@@ -27,8 +38,6 @@ try {
     if ((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid') {
         throw "The driver catalog signature is not valid"
     }
-
-    New-Item -Path $ourKey -Force | Out-Null
 
     # Trust the driver's signing certificate so Windows installs it without a prompt.
     $certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
@@ -51,17 +60,23 @@ try {
     # Driver configuration folder and the registry value the driver reads it from.
     if (-not (Test-Path -LiteralPath $confDir)) {
         New-Item -ItemType Directory -Path $confDir | Out-Null
-        New-ItemProperty -Path $ourKey -Name "CreatedVddConfig" -Value 1 -PropertyType DWord -Force | Out-Null
+        Set-Content -LiteralPath $configFlag -Value "created $confDir"
     }
     $settings = Join-Path $confDir "vdd_settings.xml"
     if (-not (Test-Path -LiteralPath $settings)) {
         Copy-Item -LiteralPath (Join-Path $driverDir "vdd_settings.xml") -Destination $settings
     }
-    if (-not (Test-Path $vddKey)) {
-        New-Item -Path $vddKey -Force | Out-Null
-    }
-    if (-not (Get-ItemProperty -Path $vddKey -Name VDDPATH -ErrorAction SilentlyContinue)) {
-        New-ItemProperty -Path $vddKey -Name VDDPATH -Value $confDir -PropertyType String -Force | Out-Null
+    # The driver falls back to C:\VirtualDisplayDriver without this value, so failing here is
+    # not fatal.
+    try {
+        if (-not (Test-Path $vddKey)) {
+            New-Item -Path $vddKey -Force | Out-Null
+        }
+        if (-not (Get-ItemProperty -Path $vddKey -Name VDDPATH -ErrorAction SilentlyContinue)) {
+            New-ItemProperty -Path $vddKey -Name VDDPATH -Value $confDir -PropertyType String -Force | Out-Null
+        }
+    } catch {
+        Write-Host "Could not set VDDPATH (the driver uses $confDir by default): $_"
     }
 
     if ($AddResolutions) {
@@ -78,7 +93,7 @@ try {
     if ($status -match 'not installed') {
         & $cli vdd install $inf
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { throw "Driver install failed ($LASTEXITCODE)" }
-        New-ItemProperty -Path $ourKey -Name "InstalledVdd" -Value 1 -PropertyType DWord -Force | Out-Null
+        Set-Content -LiteralPath $installedFlag -Value "Use That Screen Setup installed the Virtual Display Driver"
     } elseif ($AddResolutions -and $status -match ': on') {
         # Already installed by the user: reload so new resolutions apply.
         & $cli vdd restart

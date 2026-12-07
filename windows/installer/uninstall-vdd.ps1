@@ -5,9 +5,22 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ourKey = "HKLM:\SOFTWARE\UseThatScreen"
-$flags = Get-ItemProperty -Path $ourKey -ErrorAction SilentlyContinue
-if (-not $flags -or -not $flags.InstalledVdd) {
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $ps = Join-Path $env:WINDIR "sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    & $ps -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -AppDir $AppDir
+    exit $LASTEXITCODE
+}
+
+$driverDir = Join-Path $AppDir "driver"
+$installedFlag = Join-Path $driverDir "setup-installed-driver.flag"
+$configFlag = Join-Path $driverDir "setup-created-config.flag"
+# Early test builds recorded this in the registry (32-bit view).
+$oldKey = "HKLM:\SOFTWARE\WOW6432Node\UseThatScreen"
+$old = Get-ItemProperty -Path $oldKey -ErrorAction SilentlyContinue
+
+$installed = (Test-Path -LiteralPath $installedFlag) -or ($old -and $old.InstalledVdd)
+$createdConfig = (Test-Path -LiteralPath $configFlag) -or ($old -and $old.CreatedVddConfig)
+if (-not $installed) {
     exit 0
 }
 
@@ -28,7 +41,7 @@ try {
         }
     }
 
-    if ($flags.CreatedVddConfig) {
+    if ($createdConfig) {
         Remove-Item -LiteralPath "C:\VirtualDisplayDriver" -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -Path "HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver" -Recurse -Force -ErrorAction SilentlyContinue
         $parent = "HKLM:\SOFTWARE\MikeTheTech"
@@ -37,6 +50,7 @@ try {
         }
     }
 } finally {
-    Remove-Item -Path $ourKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $installedFlag, $configFlag -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $oldKey -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit 0
